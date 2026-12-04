@@ -36,6 +36,7 @@ CREATE TABLE client_tracks (
   samply_url TEXT,
   category TEXT NOT NULL DEFAULT 'mix-master' CHECK (category IN ('mix-master', 'recording')),
   requested_service TEXT,
+  master_finalized INTEGER NOT NULL DEFAULT 0 CHECK (master_finalized IN (0, 1)),
   source_track_id TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

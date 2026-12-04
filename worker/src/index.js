@@ -685,7 +685,7 @@ function trackCommentPosition(value) {
 async function trackWorkspace(clientId, env) {
   const db = clientDb(env);
   const [tracks, versions, comments] = await db.batch([
-    db.prepare("SELECT id, title, stage, category, requested_service AS requestedService, source_track_id AS sourceTrackId, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl, samply_url AS samplyUrl, created_at AS createdAt FROM client_tracks WHERE client_id = ? ORDER BY created_at DESC").bind(clientId),
+    db.prepare("SELECT id, title, stage, category, requested_service AS requestedService, master_finalized AS masterFinalized, source_track_id AS sourceTrackId, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl, samply_url AS samplyUrl, created_at AS createdAt FROM client_tracks WHERE client_id = ? ORDER BY created_at DESC").bind(clientId),
     db.prepare('SELECT v.id, v.track_id AS trackId, v.label, v.original_name AS originalName, v.mime_type AS mimeType, v.size_bytes AS sizeBytes, v.created_by AS createdBy, v.created_at AS createdAt FROM client_track_versions v JOIN client_tracks t ON t.id = v.track_id WHERE t.client_id = ? ORDER BY v.created_at DESC').bind(clientId),
     db.prepare('SELECT c.id, c.track_id AS trackId, c.version_id AS versionId, c.author_type AS authorType, c.body, c.position_seconds AS positionSeconds, c.created_at AS createdAt FROM client_track_comments c JOIN client_tracks t ON t.id = c.track_id WHERE t.client_id = ? ORDER BY c.created_at ASC').bind(clientId)
   ]);
@@ -831,19 +831,24 @@ async function financeSummary(request, env) {
   if (!admin) return error('Pedido de administração não autorizado.', 403);
   const db = clientDb(env);
   const records = await db.prepare(`
-    SELECT t.id, t.client_id AS clientId, c.display_name AS clientName, 'track' AS type, t.title AS description, t.stage, CASE WHEN t.paid_cents >= t.amount_cents THEN 'paid' WHEN t.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, t.amount_cents AS amountCents, t.paid_cents AS paidCents, t.payment_url AS paymentUrl, t.created_at AS createdAt, NULL AS endsAt
+    SELECT t.id, t.client_id AS clientId, c.display_name AS clientName, 'track' AS type, t.title AS description, t.stage, t.category, t.requested_service AS requestedService, t.master_finalized AS masterFinalized, CASE WHEN t.paid_cents >= t.amount_cents THEN 'paid' WHEN t.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, t.amount_cents AS amountCents, t.paid_cents AS paidCents, t.payment_url AS paymentUrl, t.created_at AS createdAt, NULL AS endsAt
     FROM client_tracks t JOIN clients c ON c.id = t.client_id
     UNION ALL
-    SELECT a.id, COALESCE(a.client_id, 'guest:' || a.id) AS clientId, COALESCE(c.display_name, a.guest_name, 'Cliente') AS clientName, 'appointment' AS type, a.service AS description, NULL AS stage, CASE WHEN a.paid_cents >= a.amount_cents THEN 'paid' WHEN a.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, a.amount_cents AS amountCents, a.paid_cents AS paidCents, a.payment_url AS paymentUrl, a.starts_at AS createdAt, a.ends_at AS endsAt
+    SELECT a.id, COALESCE(a.client_id, 'guest:' || a.id) AS clientId, COALESCE(c.display_name, a.guest_name, 'Cliente') AS clientName, 'appointment' AS type, a.service AS description, NULL AS stage, NULL AS category, NULL AS requestedService, NULL AS masterFinalized, CASE WHEN a.paid_cents >= a.amount_cents THEN 'paid' WHEN a.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, a.amount_cents AS amountCents, a.paid_cents AS paidCents, a.payment_url AS paymentUrl, a.starts_at AS createdAt, a.ends_at AS endsAt
     FROM studio_appointments a LEFT JOIN clients c ON c.id = a.client_id
     WHERE a.status != 'cancelled'
     UNION ALL
-    SELECT b.id, b.client_id AS clientId, c.display_name AS clientName, 'booking' AS type, b.service AS description, NULL AS stage, CASE WHEN b.paid_cents >= b.amount_cents THEN 'paid' WHEN b.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, b.amount_cents AS amountCents, b.paid_cents AS paidCents, b.payment_url AS paymentUrl, COALESCE(b.starts_at, b.created_at) AS createdAt, NULL AS endsAt
+    SELECT b.id, b.client_id AS clientId, c.display_name AS clientName, 'booking' AS type, b.service AS description, NULL AS stage, NULL AS category, NULL AS requestedService, NULL AS masterFinalized, CASE WHEN b.paid_cents >= b.amount_cents THEN 'paid' WHEN b.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, b.amount_cents AS amountCents, b.paid_cents AS paidCents, b.payment_url AS paymentUrl, COALESCE(b.starts_at, b.created_at) AS createdAt, NULL AS endsAt
     FROM client_bookings b JOIN clients c ON c.id = b.client_id
     WHERE b.appointment_id IS NULL
     ORDER BY createdAt DESC
   `).all();
-  const items = (records.results || []).map(item => ({ ...item, paidCents: Math.min(Number(item.amountCents || 0), Number(item.paidCents || 0)), outstandingCents: Math.max(0, Number(item.amountCents || 0) - Number(item.paidCents || 0)) }));
+  const items = (records.results || []).map(item => {
+    const paidCents = Math.min(Number(item.amountCents || 0), Number(item.paidCents || 0));
+    const remainingCents = Math.max(0, Number(item.amountCents || 0) - paidCents);
+    const deferredPayment = item.type === 'track' && item.category !== 'recording' && ['master', 'mix-master'].includes(item.requestedService) && !Number(item.masterFinalized) && remainingCents > 0;
+    return { ...item, paidCents, deferredPayment, deferredCents: deferredPayment ? remainingCents : 0, outstandingCents: deferredPayment ? 0 : remainingCents, paymentStatus: deferredPayment ? 'deferred' : item.paymentStatus };
+  });
   const totals = items.reduce((summary, item) => {
     const amount = Number(item.amountCents || 0);
     summary.total += amount;
@@ -871,7 +876,7 @@ async function dashboardSummary(request, env) {
   const today = now.toISOString().slice(0, 10);
   const [clients, finance, appointments, upcoming, activity] = await db.batch([
     db.prepare('SELECT COUNT(*) AS count FROM clients WHERE active = 1'),
-    db.prepare(`SELECT COALESCE(SUM(paid_cents), 0) AS paid, COALESCE(SUM(amount_cents - paid_cents), 0) AS pending FROM (SELECT amount_cents, paid_cents FROM client_tracks WHERE substr(created_at, 1, 7) = ? UNION ALL SELECT amount_cents, paid_cents FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ? UNION ALL SELECT amount_cents, paid_cents FROM client_bookings WHERE appointment_id IS NULL AND substr(COALESCE(starts_at, created_at), 1, 7) = ?)` ).bind(month, month, month),
+    db.prepare(`SELECT COALESCE(SUM(paid_cents), 0) AS paid, COALESCE(SUM(pending_cents), 0) AS pending FROM (SELECT paid_cents, CASE WHEN requested_service IN ('master', 'mix-master') AND master_finalized = 0 THEN 0 ELSE amount_cents - paid_cents END AS pending_cents FROM client_tracks WHERE substr(created_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM client_bookings WHERE appointment_id IS NULL AND substr(COALESCE(starts_at, created_at), 1, 7) = ?)` ).bind(month, month, month),
     db.prepare("SELECT COUNT(*) AS count, COALESCE(SUM((julianday(ends_at) - julianday(starts_at)) * 24), 0) AS hours FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ?").bind(month),
     db.prepare("SELECT a.id, COALESCE(c.display_name, a.guest_name, 'Cliente') AS clientName, a.service, a.starts_at AS startsAt, a.ends_at AS endsAt, a.status FROM studio_appointments a LEFT JOIN clients c ON c.id = a.client_id WHERE a.status != 'cancelled' AND a.starts_at >= ? ORDER BY a.starts_at ASC LIMIT 5").bind(`${today} 00:00`),
     db.prepare("SELECT l.action, l.created_at AS createdAt, COALESCE(c.display_name, 'Cliente removido') AS clientName FROM client_audit_log l LEFT JOIN clients c ON c.id = l.client_id ORDER BY l.created_at DESC LIMIT 6")
@@ -1279,7 +1284,7 @@ async function portalAdminMutation(request, env, resource, id) {
   if (isTrack) {
     const category = trackCategory(String(body.category || 'mix-master'));
     const service = category === 'mix-master' && body.requestedService ? requestedMixService((await contentFromGitHub(env)).content, body.requestedService) : null;
-    await db.prepare('UPDATE client_tracks SET title = ?, stage = ?, category = ?, requested_service = ?, source_track_id = ?, payment_status = ?, amount_cents = ?, paid_cents = ?, payment_url = ?, samply_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(title, ['start', 'mix', 'master'].includes(body.stage) ? body.stage : 'start', category, service?.id || null, body.sourceTrackId || null, payment.paymentStatus, payment.amountCents, payment.paidCents, paymentUrl(body.paymentUrl), samplyPlayerUrl(body.samplyUrl), id).run();
+    await db.prepare('UPDATE client_tracks SET title = ?, stage = ?, category = ?, requested_service = ?, master_finalized = ?, source_track_id = ?, payment_status = ?, amount_cents = ?, paid_cents = ?, payment_url = ?, samply_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(title, ['start', 'mix', 'master'].includes(body.stage) ? body.stage : 'start', category, service?.id || null, body.masterFinalized ? 1 : 0, body.sourceTrackId || null, payment.paymentStatus, payment.amountCents, payment.paidCents, paymentUrl(body.paymentUrl), samplyPlayerUrl(body.samplyUrl), id).run();
   }
   else await db.prepare('UPDATE client_bookings SET service = ?, starts_at = ?, payment_status = ?, amount_cents = ?, paid_cents = ?, payment_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(title, body.startsAt || null, payment.paymentStatus, payment.amountCents, payment.paidCents, paymentUrl(body.paymentUrl), id).run();
   await db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action) VALUES (?, ?, ?, ?)').bind(randomId(), item.client_id, admin.login, `${resource}.updated`).run();

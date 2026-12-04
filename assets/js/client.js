@@ -39,6 +39,7 @@ const paymentFields = item => {
   return { amount, paid, due: Math.max(0, amount - paid), paymentStatus: paid >= amount ? 'paid' : paid > 0 ? 'partial' : 'pending' };
 };
 const paymentLabel = item => {
+  if (item.deferredPayment) return item.paid > 0 ? `Pago ${money(item.paid)} · restante após conclusão da Master` : 'Pagamento após conclusão da Master';
   if (item.amount <= 0) return 'Pagamento a definir';
   if (item.due <= 0) return `Pago ${money(item.paid)} · confirmado`;
   return item.paid > 0 ? `Pago ${money(item.paid)} · faltam ${money(item.due)}` : '';
@@ -49,7 +50,12 @@ function normalisePortal(data) {
   return {
     client: data.client.name,
     artistProfile: data.artistProfile || null,
-    tracks: (data.tracks || []).map(item => ({ id: item.id, title: item.title, stage: item.stage, category: item.category || 'mix-master', requestedService: item.requestedService || '', sourceTrackId: item.sourceTrackId || '', versions: item.versions || [], comments: item.comments || [], ...paymentFields(item), paymentUrl: item.paymentUrl || '', samplyUrl: item.samplyUrl || '' })),
+    tracks: (data.tracks || []).map(item => {
+      const track = { id: item.id, title: item.title, stage: item.stage, category: item.category || 'mix-master', requestedService: item.requestedService || '', masterFinalized: Boolean(Number(item.masterFinalized)), sourceTrackId: item.sourceTrackId || '', versions: item.versions || [], comments: item.comments || [], ...paymentFields(item), paymentUrl: item.paymentUrl || '', samplyUrl: item.samplyUrl || '' };
+      track.deferredPayment = track.category !== 'recording' && ['master', 'mix-master'].includes(track.requestedService) && !track.masterFinalized && track.due > 0;
+      track.countedDue = track.deferredPayment ? 0 : track.due;
+      return track;
+    }),
     mixMasterServices: (data.mixMasterServices || []).filter(item => item.active !== false),
     bookings: [...appointments, ...(data.bookings || []).filter(item => !linkedAppointments.has(item.appointmentId)).map(item => ({ id: item.id, date: item.startsAt || 'A confirmar', time: '', service: item.service, ...paymentFields(item), paymentUrl: item.paymentUrl || '' }))]
   };
@@ -142,7 +148,7 @@ function renderTrack(track) {
     ${stagesPanel}
     ${playerUiEnabled ? renderTrackPlayer(track, versions) : recordingSubmission}
     ${playerUiEnabled && versionAndCommentUiEnabled && track.category !== 'recording' ? `<button type="button" class="track-comments-toggle" data-toggle-track-comments="${escapeHtml(track.id)}" aria-expanded="${commentsOpen ? 'true' : 'false'}">Comentários <span>${comments.length}</span></button>${commentsPanel}` : ''}
-    ${track.category === 'recording' ? '' : `<div class="track-payment ${track.paymentStatus}">${paymentLabel(track) ? `<span>${paymentLabel(track)}</span>` : ''}${track.due === 0 ? '<span class="track-payment-mark">✓</span>' : `<button type="button" data-payment-url="${escapeHtml(track.paymentUrl || '')}">Pagar ${money(track.due)}</button>`}</div>`}
+    ${track.category === 'recording' ? '' : `<div class="track-payment ${track.deferredPayment ? 'deferred' : track.paymentStatus}">${paymentLabel(track) ? `<span>${paymentLabel(track)}</span>` : ''}${track.deferredPayment ? '' : track.due === 0 ? '<span class="track-payment-mark">✓</span>' : `<button type="button" data-payment-url="${escapeHtml(track.paymentUrl || '')}">Pagar ${money(track.due)}</button>`}</div>`}
   </article>`;
 }
 
@@ -183,7 +189,7 @@ const portal = document.getElementById('clientPortal');
 function renderPortal() {
 trackAudioUrls.forEach(url => URL.revokeObjectURL(url));
 trackAudioUrls.clear();
-const outstanding = [...clientData.tracks, ...clientData.bookings].reduce((total, item) => total + Number(item.due || 0), 0);
+const outstanding = [...clientData.tracks, ...clientData.bookings].reduce((total, item) => total + Number(item.countedDue ?? item.due ?? 0), 0);
 const portalNote = apiBase ? 'Área privada · acesso protegido por credenciais.' : 'Protótipo local · o acesso real de cada cliente será ligado numa fase seguinte.';
 const bookings = splitBookings(clientData.bookings);
 const musicTracks = clientData.tracks.filter(track => (track.category || 'mix-master') === musicTab);

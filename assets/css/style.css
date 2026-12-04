@@ -239,6 +239,7 @@ button.admin-dashboard-card:hover { border-color: #16c7f3; }
 .finance-status.paid { color: #16c7f3; }
 .finance-status.pending { color: #ffd166; }
 .finance-status.partial { color: #9de7f7; }
+.finance-status.deferred { color: #8eb6c5; }
 .finance-tabs { display: flex; gap: 24px; border-bottom: 1px solid rgba(255,255,255,.12); margin-bottom: 24px; }
 .finance-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; color: rgba(255,255,255,.55); cursor: pointer; font: inherit; font-size: .84rem; padding: 0 0 12px; }
 .finance-tabs button:hover, .finance-tabs button.active { color: #fff; }
@@ -1304,6 +1305,7 @@ footer p {
 .track-payment { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.1); color: rgba(255,255,255,.7); font-size: .8rem; }
 .track-payment.pending { color: #ffd06a; }
 .track-payment.partial { color: #9de7f7; }
+.track-payment.deferred { color: #9de7f7; }
 .track-payment button { border: 1px solid currentColor; background: transparent; color: inherit; padding: 8px 11px; cursor: pointer; font: inherit; font-size: .77rem; }
 .track-payment-mark { color: #16c7f3; font-size: 1.2rem; }
 .track-tabs { display: flex; gap: 18px; border-bottom: 1px solid rgba(255,255,255,.14); margin: -2px 0 22px; }
