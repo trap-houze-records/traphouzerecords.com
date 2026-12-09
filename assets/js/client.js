@@ -39,6 +39,7 @@ const paymentFields = item => {
   return { amount, paid, due: Math.max(0, amount - paid), paymentStatus: paid >= amount ? 'paid' : paid > 0 ? 'partial' : 'pending' };
 };
 const paymentLabel = item => {
+  if (item.planIncluded) return 'Incluído no plano mensal';
   if (item.deferredPayment) return item.paid > 0 ? `Pago ${money(item.paid)} · restante após conclusão da Master` : 'Pagamento após conclusão da Master';
   if (item.amount <= 0) return 'Pagamento a definir';
   if (item.due <= 0) return `Pago ${money(item.paid)} · confirmado`;
@@ -50,8 +51,9 @@ function normalisePortal(data) {
   return {
     client: data.client.name,
     artistProfile: data.artistProfile || null,
+    plan: data.plan || null,
     tracks: (data.tracks || []).map(item => {
-      const track = { id: item.id, title: item.title, stage: item.stage, category: item.category || 'mix-master', requestedService: item.requestedService || '', masterFinalized: Boolean(Number(item.masterFinalized)), sourceTrackId: item.sourceTrackId || '', versions: item.versions || [], comments: item.comments || [], ...paymentFields(item), paymentUrl: item.paymentUrl || '', samplyUrl: item.samplyUrl || '' };
+      const track = { id: item.id, title: item.title, stage: item.stage, category: item.category || 'mix-master', requestedService: item.requestedService || '', masterFinalized: Boolean(Number(item.masterFinalized)), sourceTrackId: item.sourceTrackId || '', planIncluded: Boolean(item.clientPlanId), versions: item.versions || [], comments: item.comments || [], ...paymentFields(item), paymentUrl: item.paymentUrl || '', samplyUrl: item.samplyUrl || '' };
       track.deferredPayment = track.category !== 'recording' && ['master', 'mix-master'].includes(track.requestedService) && !track.masterFinalized && track.due > 0;
       track.countedDue = track.deferredPayment ? 0 : track.due;
       return track;
@@ -59,6 +61,16 @@ function normalisePortal(data) {
     mixMasterServices: (data.mixMasterServices || []).filter(item => item.active !== false),
     bookings: [...appointments, ...(data.bookings || []).filter(item => !linkedAppointments.has(item.appointmentId)).map(item => ({ id: item.id, date: item.startsAt || 'A confirmar', time: '', service: item.service, ...paymentFields(item), paymentUrl: item.paymentUrl || '' }))]
   };
+}
+
+function renderMonthlyPlan(plan) {
+  if (!plan) return '';
+  const active = plan.status === 'active';
+  const hours = value => `${(Number(value || 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h`;
+  const pendingCycles = (plan.cycles || []).filter(cycle => Number(cycle.paidCents || 0) < Number(cycle.amountCents || 0)).slice(0, 3);
+  const currentCycle = (plan.cycles || [])[0];
+  const month = value => value ? new Intl.DateTimeFormat('pt-PT', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(value).slice(0, 7)}-15T12:00:00Z`)) : 'Ciclo atual';
+  return `<section class="client-plan-summary"><div class="booking-section-heading"><div><p class="eyebrow">Plano mensal</p><h2>O teu saldo</h2></div><span class="client-plan-status ${plan.suspended || !active ? 'suspended' : ''}">${!active ? 'Terminado' : plan.suspended ? 'Suspenso por atraso' : 'Ativo'}</span></div><div class="client-plan-balances"><article><span>Horas de aluguer disponíveis</span><strong>${hours(active ? plan.balanceMinutes : 0)}</strong><small>${hours(plan.usedMinutes)} utilizadas · ${active ? 'acumulam sem limite' : 'plano terminado'}</small></article><article><span>Mix & Master disponíveis</span><strong>${active ? Number(plan.mixCredits || 0) : 0}</strong><small>${Number(plan.usedMixCredits || 0)} utilizadas</small></article></div>${plan.suspended ? '<p class="client-plan-alert">O plano está suspenso para novas utilizações por existir uma mensalidade com mais de uma semana de atraso. As reservas já confirmadas mantêm-se.</p>' : ''}${pendingCycles.length ? `<div class="client-plan-payments"><strong>Mensalidades por regularizar</strong>${pendingCycles.map(cycle => { const due = Math.max(0, Number(cycle.amountCents || 0) - Number(cycle.paidCents || 0)); return `<div><span>${escapeHtml(month(cycle.cycleStart))} · ${Number(cycle.paidCents || 0) ? `parcial, faltam ${money(due)}` : `em falta ${money(due)}`}</span>${cycle.paymentUrl ? `<a href="${escapeHtml(cycle.paymentUrl)}" target="_blank" rel="noopener">Pagar ${money(due)}</a>` : `<b>${money(due)}</b>`}</div>`; }).join('')}</div>` : currentCycle ? `<p class="client-plan-current">Mensalidade de ${escapeHtml(month(currentCycle.cycleStart))}: paga.</p>` : ''}</section>`;
 }
 
 function renderArtistProfile(profile) {
@@ -86,7 +98,8 @@ function trackProgress(track) {
 }
 function trackSubmissionForm(sourceTrack = null) {
   const services = (clientData.mixMasterServices || []).filter(service => !sourceTrack || ['mix', 'mix-master'].includes(service.id));
-  const serviceOptions = services.map(service => `<option value="${escapeHtml(service.id)}">${escapeHtml(service.title)} · ${money(service.price)}</option>`).join('');
+  const planCoversMixMaster = clientData.plan?.status === 'active' && !clientData.plan.suspended && Number(clientData.plan.mixCredits || 0) > 0;
+  const serviceOptions = services.map(service => `<option value="${escapeHtml(service.id)}">${escapeHtml(service.title)} · ${service.id === 'mix-master' && planCoversMixMaster ? 'Incluído no plano' : money(service.price)}</option>`).join('');
   const sourceId = sourceTrack?.id || '';
   const sourceTitle = sourceTrack?.title || '';
   if (sourceTrack) return `<form class="track-submission track-submission-recording" data-track-submission data-source-track-id="${escapeHtml(sourceId)}" data-source-track-title="${escapeHtml(sourceTitle)}">
@@ -189,7 +202,7 @@ const portal = document.getElementById('clientPortal');
 function renderPortal() {
 trackAudioUrls.forEach(url => URL.revokeObjectURL(url));
 trackAudioUrls.clear();
-const outstanding = [...clientData.tracks, ...clientData.bookings].reduce((total, item) => total + Number(item.countedDue ?? item.due ?? 0), 0);
+const outstanding = [...clientData.tracks, ...clientData.bookings].reduce((total, item) => total + Number(item.countedDue ?? item.due ?? 0), 0) + Number(clientData.plan?.totalOutstandingCents || 0) / 100;
 const portalNote = apiBase ? 'Área privada · acesso protegido por credenciais.' : 'Protótipo local · o acesso real de cada cliente será ligado numa fase seguinte.';
 const bookings = splitBookings(clientData.bookings);
 const musicTracks = clientData.tracks.filter(track => (track.category || 'mix-master') === musicTab);
@@ -198,6 +211,7 @@ const submitPanel = submittingTrack === 'new' && musicTab === 'mix-master' ? tra
 portal.innerHTML = `<div class="client-shell client-simple">
   <header class="client-header"><a class="client-brand" href="/" aria-label="Trap Houze Records"><img src="/images/Logo.png" alt="Trap Houze Records"><span>Área do cliente</span></a><div class="client-user"><span>Olá, ${escapeHtml(clientData.client)}</span>${apiBase ? '<a class="client-book-session" href="/booking.html">Agendar sessão</a>' : ''}<button class="client-signout" type="button">Sair</button></div></header>
   <section class="client-simple-hero"><p class="eyebrow">O teu trabalho</p><h1>A tua agenda</h1><p>Reservas, músicas e pagamentos num só lugar.</p></section>
+  ${renderMonthlyPlan(clientData.plan)}
   <section class="booking-section booking-section-upcoming"><div class="booking-section-heading"><div><p class="eyebrow">Próximas sessões</p><h2>Reservas futuras</h2></div><span>${bookings.upcoming.length} agendadas</span></div><div class="booking-list">${bookings.upcoming.map(renderBooking).join('') || '<p class="client-empty">Ainda não tens reservas futuras.</p>'}</div></section>
   <section class="track-section"><div class="booking-section-heading"><div><p class="eyebrow">Música</p><h2>As tuas faixas</h2></div>${musicTab === 'mix-master' ? '<button type="button" class="client-book-session" data-open-track-submit>+ Mix & Master</button>' : ''}</div><div class="track-tabs" role="tablist"><button type="button" class="${musicTab === 'mix-master' ? 'active' : ''}" data-music-tab="mix-master">Mix & Master <span>${clientData.tracks.filter(track => (track.category || 'mix-master') === 'mix-master').length}</span></button><button type="button" class="${musicTab === 'recording' ? 'active' : ''}" data-music-tab="recording">Gravações <span>${recordings.length}</span></button></div>${submitPanel}<div class="track-list">${musicTracks.map(renderTrack).join('') || `<p class="client-empty">${musicTab === 'recording' ? 'Ainda não tens gravações guardadas.' : 'Ainda não tens músicas em Mix & Master.'}</p>`}</div></section>
   <section class="booking-section booking-section-history"><div class="booking-section-heading"><div><p class="eyebrow">Histórico</p><h2>Reservas anteriores</h2></div><span>${bookings.history.length} concluídas</span></div><div class="booking-list">${bookings.history.map(renderBooking).join('') || '<p class="client-empty">Ainda não existem reservas anteriores.</p>'}</div></section>

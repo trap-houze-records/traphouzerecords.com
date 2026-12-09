@@ -17,8 +17,8 @@ window.FinanceModule = (() => {
     return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, '0')}`;
   };
   const stageLabel = stage => ({ start: 'Gravação', mix: 'Mix', master: 'Master' }[stage] || 'Gravação');
-  const recordLabel = item => item.type === 'track' ? `Música · ${stageLabel(item.stage)}` : item.type === 'appointment' ? 'Sessão na agenda' : 'Reserva manual';
-  const typeLabel = type => ({ appointment: 'Sessões de estúdio', track: 'Mix & Master', booking: 'Reservas manuais' }[type] || 'Outros');
+  const recordLabel = item => item.type === 'track' ? `Música · ${stageLabel(item.stage)}` : item.type === 'appointment' ? 'Sessão na agenda' : item.type === 'plan' ? 'Mensalidade do plano' : 'Reserva manual';
+  const typeLabel = type => ({ appointment: 'Sessões de estúdio', track: 'Mix & Master', booking: 'Reservas manuais', plan: 'Planos mensais' }[type] || 'Outros');
   const paymentLabel = status => ({ paid: 'Pago', partial: 'Parcial', pending: 'Pendente', deferred: 'Aguardar Master' }[status] || 'Pendente');
   const duration = item => {
     if (!item.createdAt || !item.endsAt) return 0;
@@ -76,7 +76,7 @@ window.FinanceModule = (() => {
     }
 
     function sourceView(items) {
-      return `<section class="finance-source-grid">${['appointment', 'track', 'booking'].map(type => { const records = items.filter(item => item.type === type); const totals = summarize(records); return `<article><div><span>${typeLabel(type)}</span><strong>${totals.records}</strong></div><dl><div><dt>Faturado</dt><dd>${money(totals.total)}</dd></div><div><dt>Recebido</dt><dd>${money(totals.paid)}</dd></div><div><dt>Em falta</dt><dd class="${totals.pending ? 'has-pending' : ''}">${money(totals.pending)}</dd></div>${type === 'appointment' ? `<div><dt>Ocupação</dt><dd>${durationLabel(totals.hours)}</dd></div>` : ''}</dl></article>`; }).join('')}</section>`;
+      return `<section class="finance-source-grid">${['appointment', 'track', 'booking', 'plan'].map(type => { const records = items.filter(item => item.type === type); const totals = summarize(records); return `<article><div><span>${typeLabel(type)}</span><strong>${totals.records}</strong></div><dl><div><dt>Faturado</dt><dd>${money(totals.total)}</dd></div><div><dt>Recebido</dt><dd>${money(totals.paid)}</dd></div><div><dt>Em falta</dt><dd class="${totals.pending ? 'has-pending' : ''}">${money(totals.pending)}</dd></div>${type === 'appointment' ? `<div><dt>Ocupação</dt><dd>${durationLabel(totals.hours)}</dd></div>` : ''}</dl></article>`; }).join('')}</section>`;
     }
 
     function monthlyView(data) {

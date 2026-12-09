@@ -331,18 +331,113 @@ async function clientArtistImage(request, env) {
   await clientDb(env).prepare('INSERT INTO client_audit_log (id, client_id, actor, action) VALUES (?, ?, ?, ?)').bind(randomId(), session.clientId, `client:${session.clientId}`, 'artist_profile.image_updated').run();
   return jsonResponse(await artistProfileForClient(session.clientId, env), 201);
 }
-async function portalData(clientId, env) {
+function lisbonDateKey(value = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Lisbon', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value).reduce((all, item) => ({ ...all, [item.type]: item.value }), {});
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+function monthlyCycleDate(startsOn, offset) {
+  const [year, month, day] = String(startsOn).split('-').map(Number);
+  const target = new Date(Date.UTC(year, month - 1 + offset, 1));
+  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  return `${target.getUTCFullYear()}-${String(target.getUTCMonth() + 1).padStart(2, '0')}-${String(Math.min(day, lastDay)).padStart(2, '0')}`;
+}
+function dateAfterDays(value, days) {
+  const date = new Date(`${String(value).slice(0, 10)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+async function ensurePlanCycles(db, plan) {
+  const today = lisbonDateKey();
+  for (let offset = 0; offset < 240; offset += 1) {
+    const cycleStart = monthlyCycleDate(plan.starts_on, offset);
+    if (cycleStart > today) break;
+    await db.prepare('INSERT OR IGNORE INTO client_plan_cycles (id, plan_id, cycle_start, due_on, amount_cents, paid_cents, rental_minutes, mix_credits) VALUES (?, ?, ?, ?, ?, 0, ?, ?)')
+      .bind(randomId(), plan.id, cycleStart, cycleStart, Number(plan.monthly_fee_cents), Number(plan.monthly_rental_minutes), Number(plan.monthly_mix_credits)).run();
+  }
+  const cycleRows = (await db.prepare('SELECT id, plan_id AS planId, cycle_start AS cycleStart, due_on AS dueOn, amount_cents AS amountCents, paid_cents AS paidCents, rental_minutes AS rentalMinutes, mix_credits AS mixCredits, payment_url AS paymentUrl FROM client_plan_cycles WHERE plan_id = ? ORDER BY cycle_start').bind(plan.id).all()).results || [];
+  const unlinkedMarkers = (await db.prepare("SELECT id, starts_at AS startsAt, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl FROM client_bookings WHERE client_id = ? AND appointment_id IS NULL AND plan_cycle_id IS NULL AND lower(trim(service)) = lower('Plano Mensal') ORDER BY COALESCE(starts_at, created_at), created_at")
+    .bind(plan.client_id).all()).results || [];
+  const linkedCycleIds = new Set((await db.prepare('SELECT plan_cycle_id AS cycleId FROM client_bookings WHERE plan_cycle_id IS NOT NULL').all()).results.map(row => row.cycleId));
+  for (const marker of unlinkedMarkers) {
+    let cycle = marker.startsAt ? cycleRows.find(item => item.cycleStart.slice(0, 7) === String(marker.startsAt).slice(0, 7)) : null;
+    if (!cycle || linkedCycleIds.has(cycle.id)) cycle = cycleRows.find(item => !linkedCycleIds.has(item.id));
+    if (!cycle) continue;
+    await db.batch([
+      db.prepare('UPDATE client_bookings SET plan_cycle_id = ? WHERE id = ? AND plan_cycle_id IS NULL').bind(cycle.id, marker.id),
+      db.prepare('UPDATE client_plan_cycles SET amount_cents = ?, paid_cents = ?, payment_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(Number(marker.amountCents || 0), Math.min(Number(marker.amountCents || 0), Number(marker.paidCents || 0)), marker.paymentUrl || null, cycle.id)
+    ]);
+    cycle.amountCents = Number(marker.amountCents || 0);
+    cycle.paidCents = Math.min(cycle.amountCents, Number(marker.paidCents || 0));
+    cycle.paymentUrl = marker.paymentUrl || null;
+    linkedCycleIds.add(cycle.id);
+  }
+  return cycleRows;
+}
+async function syncPlanAppointments(db, plan) {
+  const start = `${plan.starts_on} 00:00`;
+  await db.batch([
+    db.prepare("UPDATE studio_appointments SET client_plan_id = ? WHERE client_id = ? AND lower(trim(service)) = lower('Alugar o Estúdio') AND amount_cents = 0 AND starts_at >= ? AND (client_plan_id IS NULL OR client_plan_id = ?)").bind(plan.id, plan.client_id, start, plan.id),
+    db.prepare("UPDATE studio_appointments SET client_plan_id = NULL WHERE client_plan_id = ? AND (client_id IS NULL OR client_id != ? OR lower(trim(service)) != lower('Alugar o Estúdio') OR amount_cents != 0 OR starts_at < ?)").bind(plan.id, plan.client_id, start)
+  ]);
+}
+async function clientPlanSnapshot(db, clientId) {
+  const plan = await db.prepare('SELECT id, client_id AS clientId, starts_on AS startsOn, monthly_fee_cents AS monthlyFeeCents, monthly_rental_minutes AS monthlyRentalMinutes, monthly_mix_credits AS monthlyMixCredits, status FROM client_monthly_plans WHERE client_id = ? ORDER BY created_at DESC LIMIT 1').bind(clientId).first();
+  if (!plan) return null;
+  const storedPlan = { ...plan, client_id: plan.clientId, starts_on: plan.startsOn, monthly_fee_cents: plan.monthlyFeeCents, monthly_rental_minutes: plan.monthlyRentalMinutes, monthly_mix_credits: plan.monthlyMixCredits };
+  if (plan.status === 'active') {
+    await ensurePlanCycles(db, storedPlan);
+    await syncPlanAppointments(db, storedPlan);
+  }
+  const [cyclesResult, adjustmentResult, adjustmentTotals, usageResult, rentalResult] = await Promise.all([
+    db.prepare('SELECT id, cycle_start AS cycleStart, due_on AS dueOn, amount_cents AS amountCents, paid_cents AS paidCents, rental_minutes AS rentalMinutes, mix_credits AS mixCredits, payment_url AS paymentUrl FROM client_plan_cycles WHERE plan_id = ? ORDER BY cycle_start DESC').bind(plan.id).all(),
+    db.prepare('SELECT id, minutes_delta AS minutesDelta, reason, actor, created_at AS createdAt FROM client_plan_hour_adjustments WHERE plan_id = ? ORDER BY created_at DESC LIMIT 100').bind(plan.id).all(),
+    db.prepare('SELECT COALESCE(SUM(minutes_delta), 0) AS minutes FROM client_plan_hour_adjustments WHERE plan_id = ?').bind(plan.id).first(),
+    db.prepare('SELECT COALESCE(SUM(credits), 0) AS credits FROM client_plan_mix_usages WHERE plan_id = ?').bind(plan.id).first(),
+    db.prepare("SELECT COALESCE(SUM(CAST(ROUND((julianday(ends_at) - julianday(starts_at)) * 1440) AS INTEGER)), 0) AS minutes FROM studio_appointments WHERE client_plan_id = ? AND status != 'cancelled'").bind(plan.id).first()
+  ]);
+  const cycles = cyclesResult.results || [];
+  const paidCycles = cycles.filter(cycle => Number(cycle.paidCents) >= Number(cycle.amountCents));
+  const includedMinutes = paidCycles.reduce((total, cycle) => total + Number(cycle.rentalMinutes || 0), 0);
+  const adjustments = adjustmentResult.results || [];
+  const adjustedMinutes = Number(adjustmentTotals?.minutes || 0);
+  const usedMinutes = Number(rentalResult?.minutes || 0);
+  const includedMixCredits = paidCycles.reduce((total, cycle) => total + Number(cycle.mixCredits || 0), 0);
+  const usedMixCredits = Number(usageResult?.credits || 0);
+  const today = lisbonDateKey();
+  const overdueCycles = cycles.filter(cycle => Number(cycle.paidCents) < Number(cycle.amountCents) && dateAfterDays(cycle.dueOn, 7) <= today);
+  const totalOutstandingCents = cycles.reduce((total, cycle) => total + Math.max(0, Number(cycle.amountCents || 0) - Number(cycle.paidCents || 0)), 0);
+  return {
+    ...plan,
+    suspended: plan.status === 'active' && overdueCycles.length > 0,
+    balanceMinutes: Math.max(0, includedMinutes + adjustedMinutes - usedMinutes),
+    includedMinutes,
+    usedMinutes,
+    adjustedMinutes,
+    mixCredits: Math.max(0, includedMixCredits - usedMixCredits),
+    usedMixCredits,
+    totalOutstandingCents,
+    cycles,
+    adjustments
+  };
+}
+async function syncActiveClientPlans(db) {
+  const rows = await db.prepare("SELECT client_id AS clientId FROM client_monthly_plans WHERE status = 'active'").all();
+  for (const row of rows.results || []) await clientPlanSnapshot(db, row.clientId);
+}
+async function portalData(clientId, env, includePlanAudit = false) {
   const db = clientDb(env);
   const client = await db.prepare('SELECT id, display_name AS name, username, email, phone, active FROM clients WHERE id = ?').bind(clientId).first();
   if (!client) return null;
   const artistProfile = await artistProfileForClient(clientId, env);
+  const plan = await clientPlanSnapshot(db, clientId);
+  if (plan && !includePlanAudit) plan.adjustments = [];
   const [tracks, bookings, appointments, content] = await Promise.all([
     trackWorkspace(clientId, env),
-    db.prepare("SELECT id, appointment_id AS appointmentId, service, starts_at AS startsAt, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl FROM client_bookings WHERE client_id = ? ORDER BY starts_at DESC").bind(clientId).all(),
-    db.prepare("SELECT id, client_id AS clientId, service, starts_at AS startsAt, ends_at AS endsAt, status, notes, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl FROM studio_appointments WHERE client_id = ? AND status != 'cancelled' ORDER BY starts_at DESC").bind(clientId).all(),
+    db.prepare("SELECT id, appointment_id AS appointmentId, plan_cycle_id AS planCycleId, service, starts_at AS startsAt, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl FROM client_bookings WHERE client_id = ? ORDER BY starts_at DESC").bind(clientId).all(),
+    db.prepare("SELECT id, client_id AS clientId, client_plan_id AS clientPlanId, service, starts_at AS startsAt, ends_at AS endsAt, status, notes, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl FROM studio_appointments WHERE client_id = ? AND status != 'cancelled' ORDER BY starts_at DESC").bind(clientId).all(),
     contentFromGitHub(env)
   ]);
-  return { client, tracks, bookings: bookings.results, appointments: appointments.results, artistProfile, mixMasterServices: mixMasterServicesFromContent(content.content) };
+  return { client, tracks, bookings: bookings.results.filter(item => !item.planCycleId), appointments: appointments.results, artistProfile, mixMasterServices: mixMasterServicesFromContent(content.content), plan };
 }
 async function clientLogin(request, env) {
   let body;
@@ -383,19 +478,28 @@ async function clientTrackRequest(request, env) {
   const service = category === 'mix-master' ? requestedMixService(content, body.requestedService, true) : null;
   const sourceTrackId = String(body.sourceTrackId || '').trim() || null;
   const db = clientDb(env);
+  const plan = category === 'mix-master' && service?.id === 'mix-master' ? await clientPlanSnapshot(db, session.clientId) : null;
+  const includedByPlan = Boolean(plan?.status === 'active' && !plan.suspended && Number(plan.mixCredits) > 0);
+  const planId = includedByPlan ? plan.id : null;
   if (sourceTrackId) {
     const source = await clientOwnedTrack(db, session.clientId, sourceTrackId);
     if (source.category !== 'recording') return error('A origem tem de ser uma gravação tua.', 400);
     if (!['mix', 'mix-master'].includes(service?.id)) return error('Uma gravação só pode ser submetida para Mix ou Mix & Master.', 400);
-    const amountCents = Math.round((service?.price || 0) * 100);
-    await db.prepare("UPDATE client_tracks SET title = ?, stage = 'mix', category = 'mix-master', requested_service = ?, source_track_id = NULL, payment_status = 'pending', amount_cents = ?, paid_cents = 0, payment_url = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND category = 'recording'").bind(source.title, service.id, amountCents, source.id, session.clientId).run();
-    await db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), session.clientId, `client:${session.clientId}`, 'recordings.submitted', JSON.stringify({ id: source.id, requestedService: service.id })).run();
-    return jsonResponse({ id: source.id, title: source.title, category: 'mix-master', stage: 'mix', requestedService: service.id }, 201);
+    const amountCents = includedByPlan ? 0 : Math.round((service?.price || 0) * 100);
+    const paidCents = 0;
+    const statements = [db.prepare("UPDATE client_tracks SET title = ?, stage = 'mix', category = 'mix-master', requested_service = ?, source_track_id = NULL, client_plan_id = ?, payment_status = ?, amount_cents = ?, paid_cents = ?, payment_url = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND category = 'recording'").bind(source.title, service.id, planId, includedByPlan ? 'paid' : 'pending', amountCents, paidCents, source.id, session.clientId)];
+    if (includedByPlan) statements.push(db.prepare('INSERT INTO client_plan_mix_usages (id, plan_id, track_id, track_title, credits) VALUES (?, ?, ?, ?, 1)').bind(randomId(), plan.id, source.id, source.title));
+    statements.push(db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), session.clientId, `client:${session.clientId}`, 'recordings.submitted', JSON.stringify({ id: source.id, requestedService: service.id, planIncluded: includedByPlan })));
+    await db.batch(statements);
+    return jsonResponse({ id: source.id, title: source.title, category: 'mix-master', stage: 'mix', requestedService: service.id, planIncluded: includedByPlan }, 201);
   }
   const id = randomId();
-  await db.prepare('INSERT INTO client_tracks (id, client_id, title, stage, category, requested_service, source_track_id, payment_status, amount_cents, paid_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)').bind(id, session.clientId, title, 'start', category, service?.id || null, sourceTrackId, 'pending', Math.round((service?.price || 0) * 100)).run();
-  await db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), session.clientId, `client:${session.clientId}`, 'tracks.submitted', JSON.stringify({ id, category, requestedService: service?.id || null })).run();
-  return jsonResponse({ id, title, category, requestedService: service?.id || null }, 201);
+  const amountCents = includedByPlan ? 0 : Math.round((service?.price || 0) * 100);
+  const statements = [db.prepare('INSERT INTO client_tracks (id, client_id, title, stage, category, requested_service, source_track_id, client_plan_id, payment_status, amount_cents, paid_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)').bind(id, session.clientId, title, 'start', category, service?.id || null, sourceTrackId, planId, includedByPlan ? 'paid' : 'pending', amountCents)];
+  if (includedByPlan) statements.push(db.prepare('INSERT INTO client_plan_mix_usages (id, plan_id, track_id, track_title, credits) VALUES (?, ?, ?, ?, 1)').bind(randomId(), plan.id, id, title));
+  statements.push(db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), session.clientId, `client:${session.clientId}`, 'tracks.submitted', JSON.stringify({ id, category, requestedService: service?.id || null, planIncluded: includedByPlan })));
+  await db.batch(statements);
+  return jsonResponse({ id, title, category, requestedService: service?.id || null, planIncluded: includedByPlan }, 201);
 }
 async function clientTrackVersion(request, env, trackId) {
   const session = await clientSession(request, env);
@@ -591,8 +695,86 @@ async function portalAdminClients(request, env) {
 async function portalAdminClient(request, env, clientId) {
   const user = await adminSession(request, env);
   if (!user) return error('Inicie sessão como administrador.', 401);
-  const portal = await portalData(clientId, env);
+  const portal = await portalData(clientId, env, true);
   return portal ? jsonResponse(portal) : error('Cliente não encontrado.', 404);
+}
+function planSettings(body) {
+  const startsOn = String(body.startsOn || '').trim();
+  const parsedStart = /^\d{4}-\d{2}-\d{2}$/.test(startsOn) ? new Date(`${startsOn}T00:00:00Z`) : null;
+  if (!parsedStart || Number.isNaN(parsedStart.getTime()) || parsedStart.toISOString().slice(0, 10) !== startsOn) throw inputError('Indique uma data de início válida.');
+  const monthlyFeeCents = cents(body.monthlyFee);
+  const hours = Number(body.monthlyRentalHours);
+  const mixCredits = Number(body.monthlyMixCredits);
+  if (!Number.isFinite(hours) || hours < 0 || hours > 1000 || Math.round(hours * 2) !== hours * 2) throw inputError('As horas mensais têm de ser um valor entre 0 e 1000, em blocos de meia hora.');
+  if (!Number.isInteger(mixCredits) || mixCredits < 0 || mixCredits > 1000) throw inputError('O número de créditos Mix & Master é inválido.');
+  return { startsOn, monthlyFeeCents, monthlyRentalMinutes: Math.round(hours * 60), monthlyMixCredits: mixCredits };
+}
+async function adminClientPlan(request, env, clientId) {
+  const admin = await requirePortalAdmin(request, env);
+  if (!admin) return error('Pedido de administração não autorizado.', 403);
+  if (request.method !== 'POST') return error('Método não permitido.', 405);
+  let body;
+  try { body = await request.json(); } catch { return error('Pedido inválido.'); }
+  const db = clientDb(env);
+  if (!await db.prepare('SELECT id FROM clients WHERE id = ?').bind(clientId).first()) return error('Cliente não encontrado.', 404);
+  const existing = await db.prepare("SELECT id FROM client_monthly_plans WHERE client_id = ? AND status = 'active'").bind(clientId).first();
+  if (existing) return error('Este cliente já tem um plano mensal ativo.', 409);
+  const settings = planSettings(body);
+  const id = randomId();
+  await db.batch([
+    db.prepare('INSERT INTO client_monthly_plans (id, client_id, starts_on, monthly_fee_cents, monthly_rental_minutes, monthly_mix_credits) VALUES (?, ?, ?, ?, ?, ?)').bind(id, clientId, settings.startsOn, settings.monthlyFeeCents, settings.monthlyRentalMinutes, settings.monthlyMixCredits),
+    db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), clientId, admin.login, 'client_plan.created', JSON.stringify(settings))
+  ]);
+  return jsonResponse(await clientPlanSnapshot(db, clientId), 201);
+}
+async function adminPlanMutation(request, env, planId, operation = '', cycleId = '') {
+  const admin = await requirePortalAdmin(request, env);
+  if (!admin) return error('Pedido de administração não autorizado.', 403);
+  let body;
+  try { body = await request.json(); } catch { return error('Pedido inválido.'); }
+  const db = clientDb(env);
+  const plan = await db.prepare('SELECT id, client_id AS clientId, starts_on AS startsOn, status FROM client_monthly_plans WHERE id = ?').bind(planId).first();
+  if (!plan) return error('Plano mensal não encontrado.', 404);
+  if (operation === 'adjustments') {
+    if (request.method !== 'POST' || plan.status !== 'active') return error('Só é possível ajustar as horas de um plano ativo.', 400);
+    const hoursDelta = Number(body.hoursDelta);
+    const reason = String(body.reason || '').trim().slice(0, 300);
+    if (!Number.isFinite(hoursDelta) || hoursDelta === 0 || Math.round(hoursDelta * 2) !== hoursDelta * 2 || Math.abs(hoursDelta) > 1000 || !reason) return error('Indique um ajuste válido em blocos de meia hora e explique o motivo.');
+    await db.batch([
+      db.prepare('INSERT INTO client_plan_hour_adjustments (id, plan_id, minutes_delta, reason, actor) VALUES (?, ?, ?, ?, ?)').bind(randomId(), planId, Math.round(hoursDelta * 60), reason, admin.login),
+      db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), plan.clientId, admin.login, 'client_plan.hours_adjusted', JSON.stringify({ hoursDelta, reason }))
+    ]);
+    return jsonResponse(await clientPlanSnapshot(db, plan.clientId));
+  }
+  if (cycleId) {
+    if (request.method !== 'PATCH') return error('Método não permitido.', 405);
+    const cycle = await db.prepare('SELECT id, cycle_start AS cycleStart FROM client_plan_cycles WHERE id = ? AND plan_id = ?').bind(cycleId, planId).first();
+    if (!cycle) return error('Ciclo mensal não encontrado.', 404);
+    const amountCents = cents(body.amount);
+    const paidCents = cents(body.paidAmount);
+    if (paidCents > amountCents) return error('O montante recebido não pode ser superior ao valor total.');
+    const url = paymentUrl(body.paymentUrl);
+    const paymentStatus = paidCents >= amountCents ? 'paid' : 'pending';
+    await db.batch([
+      db.prepare('UPDATE client_plan_cycles SET amount_cents = ?, paid_cents = ?, payment_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(amountCents, paidCents, url, cycleId),
+      db.prepare('UPDATE client_bookings SET amount_cents = ?, paid_cents = ?, payment_status = ?, payment_url = ?, updated_at = CURRENT_TIMESTAMP WHERE plan_cycle_id = ?').bind(amountCents, paidCents, paymentStatus, url, cycleId),
+      db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), plan.clientId, admin.login, 'client_plan.cycle_payment_updated', JSON.stringify({ cycleStart: cycle.cycleStart, amountCents, paidCents }))
+    ]);
+    return jsonResponse(await clientPlanSnapshot(db, plan.clientId));
+  }
+  if (request.method !== 'PATCH') return error('Método não permitido.', 405);
+  const settings = planSettings({ ...body, startsOn: plan.startsOn });
+  const status = body.status === 'cancelled' ? 'cancelled' : 'active';
+  try {
+    await db.batch([
+      db.prepare('UPDATE client_monthly_plans SET monthly_fee_cents = ?, monthly_rental_minutes = ?, monthly_mix_credits = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(settings.monthlyFeeCents, settings.monthlyRentalMinutes, settings.monthlyMixCredits, status, planId),
+      db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), plan.clientId, admin.login, status === 'active' ? 'client_plan.updated' : 'client_plan.cancelled', JSON.stringify(settings))
+    ]);
+  } catch (caught) {
+    if (String(caught.message).includes('UNIQUE')) return error('Este cliente já tem outro plano mensal ativo.', 409);
+    throw caught;
+  }
+  return jsonResponse(await clientPlanSnapshot(db, plan.clientId));
 }
 async function portalCreateClient(request, env) {
   const admin = await requirePortalAdmin(request, env);
@@ -685,7 +867,7 @@ function trackCommentPosition(value) {
 async function trackWorkspace(clientId, env) {
   const db = clientDb(env);
   const [tracks, versions, comments] = await db.batch([
-    db.prepare("SELECT id, title, stage, category, requested_service AS requestedService, master_finalized AS masterFinalized, source_track_id AS sourceTrackId, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl, samply_url AS samplyUrl, created_at AS createdAt FROM client_tracks WHERE client_id = ? ORDER BY created_at DESC").bind(clientId),
+    db.prepare("SELECT id, title, stage, category, requested_service AS requestedService, master_finalized AS masterFinalized, source_track_id AS sourceTrackId, client_plan_id AS clientPlanId, CASE WHEN paid_cents >= amount_cents THEN 'paid' WHEN paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, amount_cents AS amountCents, paid_cents AS paidCents, payment_url AS paymentUrl, samply_url AS samplyUrl, created_at AS createdAt FROM client_tracks WHERE client_id = ? ORDER BY created_at DESC").bind(clientId),
     db.prepare('SELECT v.id, v.track_id AS trackId, v.label, v.original_name AS originalName, v.mime_type AS mimeType, v.size_bytes AS sizeBytes, v.created_by AS createdBy, v.created_at AS createdAt FROM client_track_versions v JOIN client_tracks t ON t.id = v.track_id WHERE t.client_id = ? ORDER BY v.created_at DESC').bind(clientId),
     db.prepare('SELECT c.id, c.track_id AS trackId, c.version_id AS versionId, c.author_type AS authorType, c.body, c.position_seconds AS positionSeconds, c.created_at AS createdAt FROM client_track_comments c JOIN client_tracks t ON t.id = c.track_id WHERE t.client_id = ? ORDER BY c.created_at ASC').bind(clientId)
   ]);
@@ -830,6 +1012,7 @@ async function financeSummary(request, env) {
   const admin = await adminSession(request, env);
   if (!admin) return error('Pedido de administração não autorizado.', 403);
   const db = clientDb(env);
+  await syncActiveClientPlans(db);
   const records = await db.prepare(`
     SELECT t.id, t.client_id AS clientId, c.display_name AS clientName, 'track' AS type, t.title AS description, t.stage, t.category, t.requested_service AS requestedService, t.master_finalized AS masterFinalized, CASE WHEN t.paid_cents >= t.amount_cents THEN 'paid' WHEN t.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, t.amount_cents AS amountCents, t.paid_cents AS paidCents, t.payment_url AS paymentUrl, t.created_at AS createdAt, NULL AS endsAt
     FROM client_tracks t JOIN clients c ON c.id = t.client_id
@@ -840,7 +1023,10 @@ async function financeSummary(request, env) {
     UNION ALL
     SELECT b.id, b.client_id AS clientId, c.display_name AS clientName, 'booking' AS type, b.service AS description, NULL AS stage, NULL AS category, NULL AS requestedService, NULL AS masterFinalized, CASE WHEN b.paid_cents >= b.amount_cents THEN 'paid' WHEN b.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, b.amount_cents AS amountCents, b.paid_cents AS paidCents, b.payment_url AS paymentUrl, COALESCE(b.starts_at, b.created_at) AS createdAt, NULL AS endsAt
     FROM client_bookings b JOIN clients c ON c.id = b.client_id
-    WHERE b.appointment_id IS NULL
+    WHERE b.appointment_id IS NULL AND b.plan_cycle_id IS NULL
+    UNION ALL
+    SELECT cy.id, p.client_id AS clientId, c.display_name AS clientName, 'plan' AS type, 'Plano Mensal' AS description, NULL AS stage, NULL AS category, NULL AS requestedService, NULL AS masterFinalized, CASE WHEN cy.paid_cents >= cy.amount_cents THEN 'paid' WHEN cy.paid_cents > 0 THEN 'partial' ELSE 'pending' END AS paymentStatus, cy.amount_cents AS amountCents, cy.paid_cents AS paidCents, cy.payment_url AS paymentUrl, cy.cycle_start || ' 00:00' AS createdAt, NULL AS endsAt
+    FROM client_plan_cycles cy JOIN client_monthly_plans p ON p.id = cy.plan_id JOIN clients c ON c.id = p.client_id
     ORDER BY createdAt DESC
   `).all();
   const items = (records.results || []).map(item => {
@@ -871,12 +1057,13 @@ async function dashboardSummary(request, env) {
   const admin = await adminSession(request, env);
   if (!admin) return error('Pedido de administração não autorizado.', 403);
   const db = clientDb(env);
+  await syncActiveClientPlans(db);
   const now = new Date();
   const month = now.toISOString().slice(0, 7);
   const today = now.toISOString().slice(0, 10);
   const [clients, finance, appointments, upcoming, activity] = await db.batch([
     db.prepare('SELECT COUNT(*) AS count FROM clients WHERE active = 1'),
-    db.prepare(`SELECT COALESCE(SUM(paid_cents), 0) AS paid, COALESCE(SUM(pending_cents), 0) AS pending FROM (SELECT paid_cents, CASE WHEN requested_service IN ('master', 'mix-master') AND master_finalized = 0 THEN 0 ELSE amount_cents - paid_cents END AS pending_cents FROM client_tracks WHERE substr(created_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM client_bookings WHERE appointment_id IS NULL AND substr(COALESCE(starts_at, created_at), 1, 7) = ?)` ).bind(month, month, month),
+    db.prepare(`SELECT COALESCE(SUM(paid_cents), 0) AS paid, COALESCE(SUM(pending_cents), 0) AS pending FROM (SELECT paid_cents, CASE WHEN requested_service IN ('master', 'mix-master') AND master_finalized = 0 THEN 0 ELSE amount_cents - paid_cents END AS pending_cents FROM client_tracks WHERE substr(created_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM client_bookings WHERE appointment_id IS NULL AND plan_cycle_id IS NULL AND substr(COALESCE(starts_at, created_at), 1, 7) = ? UNION ALL SELECT paid_cents, amount_cents - paid_cents AS pending_cents FROM client_plan_cycles WHERE substr(cycle_start, 1, 7) = ?)` ).bind(month, month, month, month),
     db.prepare("SELECT COUNT(*) AS count, COALESCE(SUM((julianday(ends_at) - julianday(starts_at)) * 24), 0) AS hours FROM studio_appointments WHERE status != 'cancelled' AND substr(starts_at, 1, 7) = ?").bind(month),
     db.prepare("SELECT a.id, COALESCE(c.display_name, a.guest_name, 'Cliente') AS clientName, a.service, a.starts_at AS startsAt, a.ends_at AS endsAt, a.status FROM studio_appointments a LEFT JOIN clients c ON c.id = a.client_id WHERE a.status != 'cancelled' AND a.starts_at >= ? ORDER BY a.starts_at ASC LIMIT 5").bind(`${today} 00:00`),
     db.prepare("SELECT l.action, l.created_at AS createdAt, COALESCE(c.display_name, 'Cliente removido') AS clientName FROM client_audit_log l LEFT JOIN clients c ON c.id = l.client_id ORDER BY l.created_at DESC LIMIT 6")
@@ -1149,17 +1336,20 @@ async function publicBooking(request, env) {
   const overlapsBlock = blocks.some(item => startsAt < bookingDateTime(item.date, item.endsAt) && endsAt > bookingDateTime(item.date, item.startsAt));
   if (overlapsBlock) return error('Este período está bloqueado pelo estúdio.', 409);
   if (!sessionClient && (!guestName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail))) return error('Indique o nome e um e-mail válido.');
-  const amountCents = Math.round(bookingService.pricePerHour * duration * 100);
-  const appointment = { clientId: sessionClient?.id || null, guestName: sessionClient ? null : guestName, guestPhone: null, guestEmail: sessionClient ? null : guestEmail, service, startsAt, endsAt, status: 'pending', amountCents, paidCents: 0, paymentStatus: 'pending', paymentUrl: null, notes };
+  const plan = sessionClient && bookingService.id === 'studio-rental' ? await clientPlanSnapshot(db, sessionClient.id) : null;
+  const planRental = Boolean(plan?.status === 'active' && !plan.suspended && Number(plan.balanceMinutes) >= duration * 60);
+  const amountCents = planRental ? 0 : Math.round(bookingService.pricePerHour * duration * 100);
+  const appointment = { clientId: sessionClient?.id || null, guestName: sessionClient ? null : guestName, guestPhone: null, guestEmail: sessionClient ? null : guestEmail, service, startsAt, endsAt, status: 'pending', amountCents, paidCents: 0, paymentStatus: amountCents === 0 ? 'paid' : 'pending', paymentUrl: null, notes, planId: planRental ? plan.id : null };
   if (await hasAppointmentConflict(db, appointment)) return error('Este horário já não está disponível. Escolha outro, por favor.', 409);
   if (bookingServiceUsesEngineer(bookingService) && await hasGoogleBusyConflict(env, startsAt, endsAt)) return error('O engenheiro não está disponível neste horário. Escolha outro, por favor.', 409);
   const id = randomId();
-  const statements = [db.prepare('INSERT INTO studio_appointments (id, client_id, guest_name, guest_phone, guest_email, service, starts_at, ends_at, status, amount_cents, payment_status, payment_url, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, appointment.clientId, appointment.guestName, appointment.guestPhone, appointment.guestEmail, appointment.service, appointment.startsAt, appointment.endsAt, appointment.status, appointment.amountCents, appointment.paymentStatus, appointment.paymentUrl, appointment.notes)];
+  const statements = [db.prepare('INSERT INTO studio_appointments (id, client_id, guest_name, guest_phone, guest_email, service, starts_at, ends_at, status, amount_cents, paid_cents, payment_status, payment_url, notes, client_plan_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, appointment.clientId, appointment.guestName, appointment.guestPhone, appointment.guestEmail, appointment.service, appointment.startsAt, appointment.endsAt, appointment.status, appointment.amountCents, appointment.paidCents, appointment.paymentStatus, appointment.paymentUrl, appointment.notes, appointment.planId)];
   if (sessionClient) {
     statements.push(db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action, metadata_json) VALUES (?, ?, ?, ?, ?)').bind(randomId(), sessionClient.id, `client:${sessionClient.id}`, 'booking.requested', JSON.stringify({ appointmentId: id, duration })));
   }
   await db.batch(statements);
   await syncAppointmentBooking(db, id, appointment);
+  if (sessionClient) await clientPlanSnapshot(db, sessionClient.id);
   let googleSynced = true;
   try { await googleSyncAppointment(env, db, { id, ...appointment }); } catch (caught) { console.warn('Google Calendar: reserva criada sem espelho', caught); googleSynced = false; }
   let notificationSent = false;
@@ -1185,10 +1375,11 @@ async function studioSchedule(request, env, appointmentId = '') {
     return jsonResponse({ appointments: [...appointments.results, ...external].sort((a, b) => a.startsAt.localeCompare(b.startsAt)) });
   }
   if (request.method === 'DELETE') {
-    const current = await db.prepare('SELECT id, google_event_id AS googleEventId FROM studio_appointments WHERE id = ?').bind(appointmentId).first();
+    const current = await db.prepare('SELECT id, client_id AS clientId, google_event_id AS googleEventId FROM studio_appointments WHERE id = ?').bind(appointmentId).first();
     if (!current) return error('Marcação não encontrada.', 404);
     await googleDeleteAppointment(env, current);
     await db.prepare('DELETE FROM studio_appointments WHERE id = ?').bind(appointmentId).run();
+    if (current.clientId) await clientPlanSnapshot(db, current.clientId);
     return jsonResponse({ ok: true });
   }
   let body;
@@ -1197,14 +1388,17 @@ async function studioSchedule(request, env, appointmentId = '') {
   if (await hasAppointmentConflict(db, appointment, appointmentId)) return error('Este horário entra em conflito com outra marcação.', 409);
   appointment = await appointmentClient(db, appointment);
   const id = appointmentId || randomId();
+  let previousClientId = '';
   if (appointmentId) {
-    const current = await db.prepare('SELECT id FROM studio_appointments WHERE id = ?').bind(id).first();
+    const current = await db.prepare('SELECT id, client_id AS clientId FROM studio_appointments WHERE id = ?').bind(id).first();
     if (!current) return error('Marcação não encontrada.', 404);
+    previousClientId = current.clientId || '';
     await db.prepare('UPDATE studio_appointments SET client_id = ?, guest_name = ?, guest_phone = ?, guest_email = ?, service = ?, starts_at = ?, ends_at = ?, status = ?, amount_cents = ?, paid_cents = ?, payment_status = ?, payment_url = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(appointment.clientId, appointment.guestName, appointment.guestPhone, appointment.guestEmail, appointment.service, appointment.startsAt, appointment.endsAt, appointment.status, appointment.amountCents, appointment.paidCents, appointment.paymentStatus, appointment.paymentUrl, appointment.notes, id).run();
   } else {
     await db.prepare('INSERT INTO studio_appointments (id, client_id, guest_name, guest_phone, guest_email, service, starts_at, ends_at, status, amount_cents, paid_cents, payment_status, payment_url, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, appointment.clientId, appointment.guestName, appointment.guestPhone, appointment.guestEmail, appointment.service, appointment.startsAt, appointment.endsAt, appointment.status, appointment.amountCents, appointment.paidCents, appointment.paymentStatus, appointment.paymentUrl, appointment.notes).run();
   }
   await syncAppointmentBooking(db, id, appointment);
+  for (const clientId of new Set([previousClientId, appointment.clientId].filter(Boolean))) await clientPlanSnapshot(db, clientId);
   const currentGoogle = appointmentId ? await db.prepare('SELECT google_event_id AS googleEventId FROM studio_appointments WHERE id = ?').bind(id).first() : null;
   const synced = { id, ...appointment, googleEventId: currentGoogle?.googleEventId || '' };
   let googleSynced = true;
@@ -1252,7 +1446,7 @@ async function portalAdminMutation(request, env, resource, id) {
     }
     try { await db.batch(statements); } catch (caught) { if (String(caught.message).includes('UNIQUE')) return error('Esse e-mail já pertence a outro cliente.', 409); throw caught; }
     await db.prepare('INSERT INTO client_audit_log (id, client_id, actor, action) VALUES (?, ?, ?, ?)').bind(randomId(), id, admin.login, 'client.updated').run();
-    return jsonResponse(await portalData(id, env));
+    return jsonResponse(await portalData(id, env, true));
   }
   const isTrack = resource === 'tracks';
   const table = isTrack ? 'client_tracks' : 'client_bookings';
@@ -1359,6 +1553,10 @@ export default {
       else if (url.pathname === '/finance/summary' && request.method === 'GET') response = await financeSummary(request, env);
       else if (url.pathname === '/dashboard/summary' && request.method === 'GET') response = await dashboardSummary(request, env);
       else if (url.pathname === '/client/admin/clients' && request.method === 'POST') response = await portalCreateClient(request, env);
+      else if (/^\/client\/admin\/clients\/[0-9a-f-]{36}\/plan$/i.test(url.pathname) && request.method === 'POST') response = await adminClientPlan(request, env, url.pathname.split('/')[4]);
+      else if (/^\/client\/admin\/plans\/[0-9a-f-]{36}\/adjustments$/i.test(url.pathname) && request.method === 'POST') response = await adminPlanMutation(request, env, url.pathname.split('/')[4], 'adjustments');
+      else if (/^\/client\/admin\/plans\/[0-9a-f-]{36}\/cycles\/[0-9a-f-]{36}$/i.test(url.pathname) && request.method === 'PATCH') response = await adminPlanMutation(request, env, url.pathname.split('/')[4], 'cycles', url.pathname.split('/')[6]);
+      else if (/^\/client\/admin\/plans\/[0-9a-f-]{36}$/i.test(url.pathname) && request.method === 'PATCH') response = await adminPlanMutation(request, env, url.pathname.split('/')[4]);
       else if (/^\/client\/admin\/tracks\/[0-9a-f-]{36}\/versions$/i.test(url.pathname) && request.method === 'POST') response = await adminTrackVersion(request, env, url.pathname.split('/')[4]);
       else if (/^\/client\/admin\/tracks\/[0-9a-f-]{36}\/versions\/[0-9a-f-]{36}$/i.test(url.pathname) && request.method === 'DELETE') response = await adminTrackVersionDelete(request, env, url.pathname.split('/')[4], url.pathname.split('/')[6]);
       else if (/^\/client\/admin\/tracks\/[0-9a-f-]{36}\/comments$/i.test(url.pathname) && request.method === 'POST') response = await adminTrackComment(request, env, url.pathname.split('/')[4]);

@@ -11,7 +11,7 @@ window.ClientAdminModule = (() => {
     const paid = item.paidCents === undefined ? (item.paymentStatus === 'paid' ? amount : 0) : Number(item.paidCents || 0) / 100;
     const due = Math.max(0, amount - paid);
     const deferred = item.category !== 'recording' && ['master', 'mix-master'].includes(item.requestedService) && !Number(item.masterFinalized) && due > 0;
-    return { amount, paid, due, deferred, label: deferred ? paid > 0 ? `Parcial · restante após conclusão da Master (${due.toFixed(2)} €)` : `A pagar após conclusão da Master · ${due.toFixed(2)} €` : due === 0 ? 'Pago' : paid > 0 ? `Parcial · faltam ${due.toFixed(2)} €` : `Em falta · ${due.toFixed(2)} €` };
+    return { amount, paid, due, deferred, label: item.clientPlanId && amount === 0 ? 'Incluído no plano mensal' : deferred ? paid > 0 ? `Parcial · restante após conclusão da Master (${due.toFixed(2)} €)` : `A pagar após conclusão da Master · ${due.toFixed(2)} €` : due === 0 ? 'Pago' : paid > 0 ? `Parcial · faltam ${due.toFixed(2)} €` : `Em falta · ${due.toFixed(2)} €` };
   };
 
   function mount(root, options) {
@@ -99,6 +99,30 @@ window.ClientAdminModule = (() => {
       </article>`;
     }
 
+    function planDateLabel(value) {
+      if (!value) return '—';
+      return new Intl.DateTimeFormat('pt-PT', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(value).slice(0, 7)}-15T12:00:00Z`));
+    }
+    function monthlyPlanCard() {
+      const plan = portal.plan;
+      if (!plan) {
+        const now = new Date();
+        const startsOn = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+        return `<article class="client-card client-plan-admin"><div class="manager-title-row"><div><h3>Plano mensal</h3><p class="admin-hint">Atribui horas de aluguer e Mix & Master com saldo acumulável.</p></div><span class="client-plan-admin-state">Sem plano ativo</span></div><form data-plan-create><div class="manager-record-grid"><label class="admin-field"><span>Início do plano</span><input name="startsOn" type="date" value="${startsOn}" required></label><label class="admin-field"><span>Mensalidade (€)</span><input name="monthlyFee" type="number" step="0.01" min="0" value="230" required></label></div><div class="manager-record-grid"><label class="admin-field"><span>Horas de aluguer por ciclo</span><input name="monthlyRentalHours" type="number" step="0.5" min="0" value="20" required></label><label class="admin-field"><span>Mix & Master por ciclo</span><input name="monthlyMixCredits" type="number" step="1" min="0" value="1" required></label></div><button class="manager-copy" type="submit">Ativar plano</button></form></article>`;
+      }
+      const cycleRows = (plan.cycles || []).slice(0, 12).map(cycle => {
+        const due = Math.max(0, Number(cycle.amountCents || 0) - Number(cycle.paidCents || 0));
+        const paid = Number(cycle.paidCents || 0) >= Number(cycle.amountCents || 0);
+        return `<article class="client-plan-cycle"><div class="client-plan-cycle-heading"><strong>${escapeHtml(planDateLabel(cycle.cycleStart))}</strong><span class="${paid ? 'paid' : 'pending'}">${paid ? 'Pago' : Number(cycle.paidCents || 0) ? `Parcial · faltam ${numericAmount(due)} €` : `Por receber · ${numericAmount(due)} €`}</span><small>Vence a ${escapeHtml(cycle.dueOn)}</small></div><form data-plan-cycle="${escapeHtml(cycle.id)}"><div class="manager-record-grid"><label class="admin-field"><span>Valor (€)</span><input name="amount" type="number" step="0.01" min="0" value="${numericAmount(cycle.amountCents)}" required></label><label class="admin-field"><span>Recebido (€)</span><input name="paidAmount" type="number" step="0.01" min="0" value="${numericAmount(cycle.paidCents)}" required></label></div><label class="admin-field"><span>Link de pagamento</span><input name="paymentUrl" type="url" value="${escapeHtml(cycle.paymentUrl || '')}" placeholder="https://"></label><button class="manager-preview" type="submit">Guardar pagamento</button></form></article>`;
+      }).join('');
+      const adjustmentRows = (plan.adjustments || []).slice(0, 6).map(item => `<div><span>${escapeHtml(item.reason)}<small>${escapeHtml(String(item.createdAt || '').slice(0, 16))} · ${escapeHtml(item.actor)}</small></span><strong>${Number(item.minutesDelta) > 0 ? '+' : ''}${(Number(item.minutesDelta || 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h</strong></div>`).join('');
+      const planActive = plan.status === 'active';
+      const stateLabel = !planActive ? 'Terminado' : plan.suspended ? 'Suspenso' : 'Ativo';
+      const statusOptions = `<option value="active" ${planActive ? 'selected' : ''}>Ativo</option><option value="cancelled" ${!planActive ? 'selected' : ''}>Terminado</option>`;
+      const adjustmentForm = planActive ? `<form class="client-plan-adjust" data-plan-adjustment><strong>Ajustar saldo de horas</strong><p class="admin-hint">Usa valores positivos para adicionar e negativos para retirar horas.</p><div class="manager-record-grid"><label class="admin-field"><span>Ajuste (h)</span><input name="hoursDelta" type="number" step="0.5" placeholder="Ex.: 2 ou -1.5" required></label><label class="admin-field"><span>Motivo</span><input name="reason" maxlength="300" required></label></div><button class="manager-preview" type="submit">Registar ajuste</button></form>` : '';
+      return `<article class="client-card client-plan-admin"><div class="manager-title-row"><div><h3>Plano mensal</h3><p class="admin-hint">${planActive ? `Ativo desde ${escapeHtml(plan.startsOn)}${plan.suspended ? ' · suspenso por atraso superior a uma semana' : ''}` : `Terminado · iniciado em ${escapeHtml(plan.startsOn)}`}</p></div><span class="client-plan-admin-state ${plan.suspended || !planActive ? 'suspended' : ''}">${stateLabel}</span></div><div class="client-plan-admin-balances"><div><span>Horas disponíveis</span><strong>${((planActive ? Number(plan.balanceMinutes || 0) : 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h</strong><small>${(Number(plan.usedMinutes || 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h utilizadas · ${(Number(plan.adjustedMinutes || 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h ajustadas manualmente</small></div><div><span>Mix & Master</span><strong>${planActive ? Number(plan.mixCredits || 0) : 0}</strong><small>${Number(plan.usedMixCredits || 0)} utilizados</small></div></div><form data-plan-settings><input type="hidden" name="startsOn" value="${escapeHtml(plan.startsOn)}"><div class="manager-record-grid"><label class="admin-field"><span>Mensalidade (€)</span><input name="monthlyFee" type="number" step="0.01" min="0" value="${numericAmount(plan.monthlyFeeCents)}" required></label><label class="admin-field"><span>Horas por ciclo</span><input name="monthlyRentalHours" type="number" step="0.5" min="0" value="${(Number(plan.monthlyRentalMinutes || 0) / 60).toFixed(1)}" required></label></div><div class="manager-record-grid"><label class="admin-field"><span>Mix & Master por ciclo</span><input name="monthlyMixCredits" type="number" step="1" min="0" value="${Number(plan.monthlyMixCredits || 0)}" required></label><label class="admin-field"><span>Estado do plano</span><select name="status">${statusOptions}</select></label></div><button class="manager-copy" type="submit">Guardar definições</button></form>${adjustmentForm}<section class="client-plan-adjustments"><strong>Ajustes recentes</strong>${adjustmentRows || '<small>Sem ajustes manuais.</small>'}</section><section class="client-plan-cycle-list"><div class="manager-title-row"><h4>Ciclos e pagamentos</h4><span>Total em falta: ${numericAmount(plan.totalOutstandingCents)} €</span></div>${cycleRows || '<p class="admin-hint">Ainda não existem ciclos do plano.</p>'}</section></article>`;
+    }
+
     function render() {
       adminAudioUrls.forEach(url => URL.revokeObjectURL(url));
       adminAudioUrls.clear();
@@ -112,6 +136,7 @@ window.ClientAdminModule = (() => {
       <section class="manager-content"><div class="manager-content-heading"><div><p class="eyebrow">Cliente selecionado</p><h2>${escapeHtml(client.name)}</h2></div></div><div class="manager-grid">
         <article class="client-card"><h3>Acesso</h3><label class="admin-field"><span>Nome</span><input data-client-field="name" value="${escapeHtml(client.name)}"></label><label class="admin-field"><span>E-mail</span><input type="email" data-client-field="email" value="${escapeHtml(client.email || '')}"></label><label class="admin-field"><span>WhatsApp</span><input data-client-field="phone" value="${escapeHtml(client.phone || '')}"></label><label class="admin-field"><span>Palavra-passe</span><div class="manager-password"><input type="${revealedPassword ? 'text' : 'password'}" data-client-field="password" value="${escapeHtml(revealedPassword)}" placeholder="Manter a atual" autocomplete="new-password"><button type="button" data-toggle-password>${revealedPassword ? 'Ocultar' : 'Mostrar'}</button></div></label><div class="manager-credential-actions"><button class="manager-copy" type="button" data-generate-password>Gerar nova palavra-passe</button><button class="manager-preview" type="button" data-copy-password ${revealedPassword ? '' : 'disabled'}>Copiar palavra-passe</button></div><p class="manager-security-note">Por segurança, palavras-passe existentes não podem ser recuperadas. Uma nova fica visível aqui depois de a gerar ou guardar.</p><label class="admin-check"><input type="checkbox" data-client-field="active" ${client.active ? 'checked' : ''}><span>Conta com acesso ativo</span></label><button class="manager-copy" type="button" data-save-client>Guardar acesso</button><button class="manager-delete" type="button" data-delete-client>Apagar cliente</button></article>
         <article class="client-card"><div class="manager-title-row"><h3>Mix & Master</h3><button class="client-link" type="button" data-client-add="tracks" data-track-category="mix-master">+ Música</button></div><div class="manager-records">${portal.tracks.filter(item => item.category !== 'recording').map(item => recordForm('tracks', item)).join('') || '<p class="admin-hint">Sem músicas em Mix & Master.</p>'}</div></article>
+        ${monthlyPlanCard()}
         <article class="client-card"><div class="manager-title-row"><h3>Gravações</h3><button class="client-link" type="button" data-client-add="tracks" data-track-category="recording">+ Gravação</button></div><div class="manager-records">${portal.tracks.filter(item => item.category === 'recording').map(item => recordForm('tracks', item)).join('') || '<p class="admin-hint">Sem gravações registadas.</p>'}</div></article>
         <article class="client-card"><div class="manager-title-row"><h3>Marcações na agenda</h3></div><div class="manager-records">${portal.appointments.map(appointmentForm).join('') || '<p class="admin-hint">Sem marcações registadas.</p>'}</div></article>
         <article class="client-card"><div class="manager-title-row"><h3>Reservas sem agenda</h3><button class="client-link" type="button" data-client-add="bookings">Adicionar</button></div><div class="manager-records">${portal.bookings.filter(item => !item.appointmentId).map(item => recordForm('bookings', item)).join('') || '<p class="admin-hint">Sem reservas adicionais.</p>'}</div></article>
@@ -281,6 +306,35 @@ window.ClientAdminModule = (() => {
       if (hint) hint.hidden = enabled;
     });
     root.addEventListener('submit', event => {
+      const createPlan = event.target.closest('[data-plan-create]');
+      if (createPlan) {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(createPlan));
+        const button = createPlan.querySelector('button[type="submit"]'); button.disabled = true;
+        return api(`/client/admin/clients/${encodeURIComponent(portal.client.id)}/plan`, { method: 'POST', body: JSON.stringify({ ...values, monthlyFee: Number(values.monthlyFee), monthlyRentalHours: Number(values.monthlyRentalHours), monthlyMixCredits: Number(values.monthlyMixCredits) }) }).then(() => { options.onNotice?.('Plano mensal ativado. As reservas elegíveis foram associadas.', 'success'); return refresh(portal.client.id); }).catch(options.onError).finally(() => { button.disabled = false; });
+      }
+      const planSettings = event.target.closest('[data-plan-settings]');
+      if (planSettings) {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(planSettings));
+        if (values.status === 'cancelled' && !window.confirm('Terminar o plano mensal? Os ciclos e utilizações existentes ficam guardados, mas não haverá novos créditos.')) return;
+        const button = planSettings.querySelector('button[type="submit"]'); button.disabled = true;
+        return api(`/client/admin/plans/${encodeURIComponent(portal.plan.id)}`, { method: 'PATCH', body: JSON.stringify({ ...values, monthlyFee: Number(values.monthlyFee), monthlyRentalHours: Number(values.monthlyRentalHours), monthlyMixCredits: Number(values.monthlyMixCredits) }) }).then(() => { options.onNotice?.(values.status === 'cancelled' ? 'Plano terminado; o histórico foi preservado.' : 'Definições do plano guardadas.', 'success'); return refresh(portal.client.id); }).catch(options.onError).finally(() => { button.disabled = false; });
+      }
+      const planAdjustment = event.target.closest('[data-plan-adjustment]');
+      if (planAdjustment) {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(planAdjustment));
+        const button = planAdjustment.querySelector('button[type="submit"]'); button.disabled = true;
+        return api(`/client/admin/plans/${encodeURIComponent(portal.plan.id)}/adjustments`, { method: 'POST', body: JSON.stringify({ hoursDelta: Number(values.hoursDelta), reason: values.reason }) }).then(() => { options.onNotice?.('Ajuste de horas registado.', 'success'); return refresh(portal.client.id); }).catch(options.onError).finally(() => { button.disabled = false; });
+      }
+      const cyclePayment = event.target.closest('[data-plan-cycle]');
+      if (cyclePayment) {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(cyclePayment));
+        const button = cyclePayment.querySelector('button[type="submit"]'); button.disabled = true;
+        return api(`/client/admin/plans/${encodeURIComponent(portal.plan.id)}/cycles/${encodeURIComponent(cyclePayment.dataset.planCycle)}`, { method: 'PATCH', body: JSON.stringify({ ...values, amount: Number(values.amount), paidAmount: Number(values.paidAmount) }) }).then(() => { options.onNotice?.('Pagamento do ciclo guardado.', 'success'); return refresh(portal.client.id); }).catch(options.onError).finally(() => { button.disabled = false; });
+      }
       const upload = event.target.closest('[data-admin-track-upload]');
       if (upload) {
         event.preventDefault();
