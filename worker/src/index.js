@@ -1104,6 +1104,7 @@ function googleEventDateTime(value) {
   const normalized = String(value || '').replace(' ', 'T');
   return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(normalized) ? `${normalized}:00` : normalized;
 }
+function isStudioRentalAppointment(appointment) { return /^alugar\b/i.test(String(appointment?.service || '').trim()); }
 async function googleBusyEvents(env, from, until) {
   let connection;
   try { connection = await activeGoogleConnection(env); } catch { return []; }
@@ -1119,7 +1120,7 @@ async function googleBusyEvents(env, from, until) {
     const allDay = Boolean(item.start?.date && item.end?.date);
     const startsAt = allDay ? `${item.start.date} 00:00` : googleDateTime(item.start?.dateTime);
     const endsAt = allDay ? `${item.end.date} 00:00` : googleDateTime(item.end?.dateTime);
-    return startsAt && endsAt ? { id: item.id, startsAt, endsAt, title: item.summary || 'Evento Google Calendar', allDay } : null;
+    return startsAt && endsAt ? { id: item.id, startsAt, endsAt, title: item.summary || 'Evento Google Calendar', colorId: String(item.colorId || ''), allDay } : null;
   }).filter(Boolean);
 }
 function nextCalendarDate(value) {
@@ -1137,12 +1138,20 @@ async function googleSyncAppointment(env, db, appointment) {
   if (!connection?.calendarId || appointment.status === 'cancelled') return appointment.googleEventId || null;
   const client = appointment.clientId ? await db.prepare('SELECT display_name AS name, phone FROM clients WHERE id = ?').bind(appointment.clientId).first() : null;
   const name = client?.name || appointment.guestName || 'Cliente';
-  const event = { summary: `🎧 ${appointment.service} — ${name}`, description: `Reserva Trap Houze Records\nCliente: ${name}${client?.phone || appointment.guestPhone ? `\nWhatsApp: ${client?.phone || appointment.guestPhone}` : ''}${appointment.guestEmail ? `\nE-mail: ${appointment.guestEmail}` : ''}${appointment.notes ? `\nNotas: ${appointment.notes}` : ''}\nEstado: ${appointment.status}`, location: 'Trap Houze Records', start: { dateTime: googleEventDateTime(appointment.startsAt), timeZone: 'Europe/Lisbon' }, end: { dateTime: googleEventDateTime(appointment.endsAt), timeZone: 'Europe/Lisbon' } };
+  const event = { summary: `🎧 ${appointment.service} — ${name}`, description: `Reserva Trap Houze Records\nCliente: ${name}${client?.phone || appointment.guestPhone ? `\nWhatsApp: ${client?.phone || appointment.guestPhone}` : ''}${appointment.guestEmail ? `\nE-mail: ${appointment.guestEmail}` : ''}${appointment.notes ? `\nNotas: ${appointment.notes}` : ''}\nEstado: ${appointment.status}`, location: 'Trap Houze Records', ...(!isStudioRentalAppointment(appointment) ? { colorId: '1' } : {}), start: { dateTime: googleEventDateTime(appointment.startsAt), timeZone: 'Europe/Lisbon' }, end: { dateTime: googleEventDateTime(appointment.endsAt), timeZone: 'Europe/Lisbon' } };
   const id = appointment.googleEventId;
   const result = await googleApi(env, `calendars/${encodeURIComponent(connection.calendarId)}/events${id ? `/${encodeURIComponent(id)}` : ''}`, { method: id ? 'PUT' : 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(event) });
   const googleEventId = result.payload.id;
   await db.prepare('UPDATE studio_appointments SET google_event_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(googleEventId, appointment.id).run();
   return googleEventId;
+}
+async function googleSetAppointmentColor(env, eventId, colorId) {
+  let connection;
+  try { connection = await activeGoogleConnection(env); } catch { return false; }
+  if (!connection?.calendarId || !eventId) return false;
+  const query = new URLSearchParams({ sendUpdates: 'none' });
+  await googleApi(env, `calendars/${encodeURIComponent(connection.calendarId)}/events/${encodeURIComponent(eventId)}?${query}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ colorId }) });
+  return true;
 }
 async function googleDeleteAppointment(env, appointment) {
   if (!appointment.googleEventId) return;
@@ -1370,8 +1379,14 @@ async function studioSchedule(request, env, appointmentId = '') {
         try { appointment.googleEventId = await googleSyncAppointment(env, db, appointment); } catch (caught) { console.warn('Google Calendar: não foi possível sincronizar marcação existente', caught); }
       }
     }
+    const googleEvents = await googleBusyEvents(env, from, until);
+    const googleColors = new Map(googleEvents.map(item => [item.id, item.colorId]));
+    for (const appointment of appointments.results) {
+      if (!appointment.googleEventId || appointment.status === 'cancelled' || isStudioRentalAppointment(appointment) || googleColors.get(appointment.googleEventId) === '1') continue;
+      try { await googleSetAppointmentColor(env, appointment.googleEventId, '1'); } catch (caught) { console.warn('Google Calendar: não foi possível aplicar a cor azul-pálido', caught); }
+    }
     const linkedGoogleIds = new Set(appointments.results.map(item => item.googleEventId).filter(Boolean));
-    const external = (await googleBusyEvents(env, from, until)).filter(item => !linkedGoogleIds.has(item.id)).map(item => ({ id: `google:${item.id}`, clientId: '', clientName: 'Google Calendar', clientPhone: '', service: item.title, startsAt: item.startsAt, endsAt: item.endsAt, status: 'confirmed', notes: 'Evento externo — gerido no Google Calendar.', googleEventId: item.id, source: 'google', readOnly: true }));
+    const external = googleEvents.filter(item => !linkedGoogleIds.has(item.id)).map(item => ({ id: `google:${item.id}`, clientId: '', clientName: 'Google Calendar', clientPhone: '', service: item.title, startsAt: item.startsAt, endsAt: item.endsAt, status: 'confirmed', notes: 'Evento externo — gerido no Google Calendar.', googleEventId: item.id, source: 'google', readOnly: true }));
     return jsonResponse({ appointments: [...appointments.results, ...external].sort((a, b) => a.startsAt.localeCompare(b.startsAt)) });
   }
   if (request.method === 'DELETE') {
