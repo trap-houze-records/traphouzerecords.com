@@ -46,7 +46,7 @@ const paymentLabel = item => {
   return item.paid > 0 ? `Pago ${money(item.paid)} · faltam ${money(item.due)}` : '';
 };
 function normalisePortal(data) {
-  const appointments = (data.appointments || []).map(item => ({ id: item.id, appointmentId: item.id, date: item.startsAt || 'A confirmar', time: item.endsAt ? `${String(item.startsAt || '').slice(11, 16)} — ${String(item.endsAt).slice(11, 16)}` : '', service: item.service, ...paymentFields(item), paymentUrl: item.paymentUrl || '' }));
+  const appointments = (data.appointments || []).map(item => ({ id: item.id, appointmentId: item.id, date: item.startsAt || 'A confirmar', time: item.endsAt ? `${String(item.startsAt || '').slice(11, 16)} — ${String(item.endsAt).slice(11, 16)}` : '', service: item.service, ...paymentFields(item), planIncluded: Boolean(item.clientPlanId), paymentUrl: item.paymentUrl || '' }));
   const linkedAppointments = new Set((data.bookings || []).map(item => item.appointmentId).filter(Boolean));
   return {
     client: data.client.name,
@@ -68,9 +68,9 @@ function renderMonthlyPlan(plan) {
   const active = plan.status === 'active';
   const hours = value => `${(Number(value || 0) / 60).toLocaleString('pt-PT', { maximumFractionDigits: 1 })}h`;
   const pendingCycles = (plan.cycles || []).filter(cycle => Number(cycle.paidCents || 0) < Number(cycle.amountCents || 0)).slice(0, 3);
-  const currentCycle = (plan.cycles || [])[0];
+  const monthlyValue = money(Number(plan.monthlyFeeCents || 0) / 100);
   const month = value => value ? new Intl.DateTimeFormat('pt-PT', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(value).slice(0, 7)}-15T12:00:00Z`)) : 'Ciclo atual';
-  return `<section class="client-plan-summary"><div class="booking-section-heading"><div><p class="eyebrow">Plano mensal</p><h2>O teu saldo</h2></div><span class="client-plan-status ${plan.suspended || !active ? 'suspended' : ''}">${!active ? 'Terminado' : plan.suspended ? 'Suspenso por atraso' : 'Ativo'}</span></div><div class="client-plan-balances"><article><span>Horas de aluguer disponíveis</span><strong>${hours(active ? plan.balanceMinutes : 0)}</strong><small>${hours(plan.usedMinutes)} utilizadas · ${active ? 'acumulam sem limite' : 'plano terminado'}</small></article><article><span>Mix & Master disponíveis</span><strong>${active ? Number(plan.mixCredits || 0) : 0}</strong><small>${Number(plan.usedMixCredits || 0)} utilizadas</small></article></div>${plan.suspended ? '<p class="client-plan-alert">O plano está suspenso para novas utilizações por existir uma mensalidade com mais de uma semana de atraso. As reservas já confirmadas mantêm-se.</p>' : ''}${pendingCycles.length ? `<div class="client-plan-payments"><strong>Mensalidades por regularizar</strong>${pendingCycles.map(cycle => { const due = Math.max(0, Number(cycle.amountCents || 0) - Number(cycle.paidCents || 0)); return `<div><span>${escapeHtml(month(cycle.cycleStart))} · ${Number(cycle.paidCents || 0) ? `parcial, faltam ${money(due)}` : `em falta ${money(due)}`}</span>${cycle.paymentUrl ? `<a href="${escapeHtml(cycle.paymentUrl)}" target="_blank" rel="noopener">Pagar ${money(due)}</a>` : `<b>${money(due)}</b>`}</div>`; }).join('')}</div>` : currentCycle ? `<p class="client-plan-current">Mensalidade de ${escapeHtml(month(currentCycle.cycleStart))}: paga.</p>` : ''}</section>`;
+  return `<section class="client-plan-summary"><div class="booking-section-heading"><div><p class="eyebrow">Plano mensal</p><h2>O teu saldo</h2></div><span class="client-plan-status ${plan.suspended || !active ? 'suspended' : ''}">${!active ? 'Terminado' : plan.suspended ? 'Suspenso por atraso' : 'Ativo'}</span></div><div class="client-plan-balances"><article><span>Horas de aluguer disponíveis</span><strong>${hours(active ? plan.balanceMinutes : 0)}</strong><small>${hours(plan.usedMinutes)} utilizadas · ${active ? 'acumulam sem limite' : 'plano terminado'}</small></article><article><span>Mix & Master disponíveis</span><strong>${active ? Number(plan.mixCredits || 0) : 0}</strong><small>${Number(plan.usedMixCredits || 0)} utilizadas</small></article></div>${active ? `<p class="client-plan-current">Valor do plano mensal: ${monthlyValue}/mês.</p>` : ''}${plan.suspended ? '<p class="client-plan-alert">O plano está suspenso para novas utilizações por existir uma mensalidade com mais de uma semana de atraso. As reservas já confirmadas mantêm-se.</p>' : ''}${pendingCycles.length ? `<div class="client-plan-payments"><strong>Mensalidades por regularizar</strong>${pendingCycles.map(cycle => { const due = Math.max(0, Number(cycle.amountCents || 0) - Number(cycle.paidCents || 0)); return `<div><span>${escapeHtml(month(cycle.cycleStart))} · ${Number(cycle.paidCents || 0) ? `parcial, faltam ${money(due)}` : `em falta ${money(due)}`}</span>${cycle.paymentUrl ? `<a href="${escapeHtml(cycle.paymentUrl)}" target="_blank" rel="noopener">Pagar ${money(due)}</a>` : `<b>${money(due)}</b>`}</div>`; }).join('')}</div>` : ''}</section>`;
 }
 
 function renderArtistProfile(profile) {
@@ -175,7 +175,9 @@ function bookingDisplay(booking) {
 function renderBooking(booking) {
   const display = bookingDisplay(booking);
   const hasAmount = Number(booking.amount || 0) > 0;
-  const payment = hasAmount
+  const payment = booking.planIncluded
+    ? `<span class="booking-payment-plan">${money(0)} · Incluído no plano mensal</span>`
+    : hasAmount
     ? `${paymentLabel(booking) ? `<span>${paymentLabel(booking)}</span>` : ''}${booking.due > 0 ? `<button type="button" data-payment-url="${escapeHtml(booking.paymentUrl || '')}">Pagar ${money(booking.due)}</button>` : ''}`
     : '<span class="booking-payment-unset">Pagamento a definir</span>';
   const reschedule = booking.appointmentId && bookingMoment(booking) >= new Date() ? `<a class="booking-reschedule" href="/booking.html?reschedule=${encodeURIComponent(booking.appointmentId)}">Reagendar →</a>` : '';
